@@ -19,6 +19,5 @@ install
 log
 
 checkpoints
-
-# macOS
+*.pt
 .DS_Store
