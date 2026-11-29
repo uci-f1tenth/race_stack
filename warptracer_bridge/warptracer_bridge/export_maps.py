@@ -1,22 +1,26 @@
-"""Save each layer's Cartographer map in the odom frame, on one shared grid.
+"""Save a layered map: each layer's Cartographer state, grid and the driven path.
 
-Each layer_N/map is in its own layer_N_map frame, which layer_mapper places relative
-to odom. This resamples every layer onto one odom-aligned grid, so the saved maps
-stack cell for cell and line up with the replay's ground truth. Run it while the
-mappers from layered_replay.launch.py are still up:
+Each layer_N/map is in its own layer_N_map frame, which layer_mapper fixes in the
+shared map frame. This first asks layer_mapper to finish mapping and save its
+state (<output>_layer_N.pbstream for localization, <output>_layers.json for
+WarpTracer), then resamples every layer onto one map-aligned grid, so the saved
+grids stack cell for cell and line up with the replay's ground truth. Run it
+while the mappers (layered_mapping or layered_replay.launch.py) are still up:
 
     ros2 run warptracer_bridge export_maps --ros-args -p output:=/maps/bridge -p maps:=/data/bridge.maps.npz
 
 For each layer N it writes <output>_layer_N.pgm and .yaml in nav2 map_server format
-(trinary, origin in odom, no rotation). With maps set, the grid is the ground truth's,
+(trinary, origin in map, no rotation). With maps set, the grid is the ground truth's,
 padded by margin, and it also writes <output>_layer_N_check.ppm, an overlay of the map
 on the ground truth, and prints how well each layer matches.
 """
 import math
 import os
+import time
 
 import numpy as np
 import rclpy
+from cartographer_ros_msgs.srv import WriteState
 from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -109,9 +113,13 @@ class MapExporter(Node):
         self.declare_parameter("maps", "")
         self.declare_parameter("margin", 1.0)  # meters around the ground truth grid
         self.declare_parameter("timeout", 10.0)
+        # Seconds after saving for Cartographer's final optimization to reach the grids.
+        self.declare_parameter("settle", 3.0)
         self.names = [f"layer_{n}" for n in range(int(self.get_parameter("layers").value))]
         self.output = self.get_parameter("output").value
         self.timeout = float(self.get_parameter("timeout").value)
+        self.settle = float(self.get_parameter("settle").value)
+        self.save_client = self.create_client(WriteState, "/layer_mapper/write_state")
         self.messages = {}
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -120,19 +128,33 @@ class MapExporter(Node):
             self.create_subscription(OccupancyGrid, f"/{name}/map",
                                      lambda message, name=name: self.messages.__setitem__(name, message), latched)
 
+    def save(self):
+        if not self.save_client.wait_for_service(timeout_sec=self.timeout):
+            raise RuntimeError("No /layer_mapper/write_state; is layer_mapper running?")
+        future = self.save_client.call_async(WriteState.Request(filename=self.output))
+        rclpy.spin_until_future_complete(self, future, timeout_sec=60.0)
+        if not future.done() or future.result().status.code != 0:
+            raise RuntimeError(f"layer_mapper could not save: {future.result().status.message if future.done() else 'timed out'}")
+        self.get_logger().info(future.result().status.message)
+        # Only grids drawn after the final optimization.
+        end = time.monotonic() + self.settle
+        while time.monotonic() < end:
+            rclpy.spin_once(self, timeout_sec=0.1)
+        self.messages.clear()
+
     def wait(self):
         deadline = self.get_clock().now() + Duration(seconds=self.timeout)
         while rclpy.ok() and self.get_clock().now() < deadline:
             rclpy.spin_once(self, timeout_sec=0.1)
             if len(self.messages) == len(self.names) and all(
-                    self.tf_buffer.can_transform("odom", m.header.frame_id, Time()) for m in self.messages.values()):
+                    self.tf_buffer.can_transform("map", m.header.frame_id, Time()) for m in self.messages.values()):
                 return
         missing = [n for n in self.names if n not in self.messages]
-        raise RuntimeError(f"No map from {missing}" if missing else "No odom -> layer map transform; "
-                           "are the mappers from layered_replay.launch.py still running?")
+        raise RuntimeError(f"No map from {missing}" if missing else "No map -> layer map transform; "
+                           "are the mappers still running?")
 
     def map_pose(self, frame):
-        t = self.tf_buffer.lookup_transform("odom", frame, Time()).transform
+        t = self.tf_buffer.lookup_transform("map", frame, Time()).transform
         return t.translation.x, t.translation.y, yaw_of(t.rotation)
 
     def canvas(self, poses):
@@ -162,6 +184,8 @@ class MapExporter(Node):
         return low, shape, resolution, None
 
     def export(self):
+        os.makedirs(os.path.dirname(self.output) or ".", exist_ok=True)
+        self.save()
         self.wait()
         poses = {m.header.frame_id: self.map_pose(m.header.frame_id) for m in self.messages.values()}
         origin, shape, resolution, roads = self.canvas(poses)

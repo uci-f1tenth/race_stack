@@ -1,14 +1,17 @@
-"""Publish a WarpTracer .npz recording as ROS 2 topics.
+"""Publish a WarpTracer .npz recording as ROS 2 topics, as the car would.
 
 Run: ros2 run warptracer_bridge replay --ros-args -p recording:=/data/bridge.npz
 
 base_link is the rear-axle center, as on the real car, so base_link -> laser
 matches race_stack's mount (REAL_CAR_MOUNT) for current WarpTracer recordings.
-The layer the car is on, judged from its pitch, is published on /layer.
+Like the car it publishes /scan, /odom (plus odom -> base_link) and the VESC IMU
+on /sensors/imu/raw (orientation, gyro in deg/s, gravity in g), from which
+layer_detector judges the layer.
 
-Set the maps parameter to a file from tools/export_track_maps.py to also publish
-the track's road grid for each layer on /ground_truth_map/layer_N, and the layer
-the car is on, swapped as it changes level, on /ground_truth_map/current.
+Odometry is exact unless the noise parameters are set: odom_scale_error (wheel
+speed reads this fraction long), gyro_bias (rad/s) and gyro_noise (rad/s, per
+scan) dead-reckon it from the true start pose, as the car's imu_odom would.
+pitch_noise (degrees, per scan) disturbs the IMU's pitch.
 """
 import json
 import signal
@@ -17,24 +20,19 @@ import time
 import numpy as np
 import rclpy
 from geometry_msgs.msg import TransformStamped
-from nav_msgs.msg import OccupancyGrid, Odometry
+from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Int32
+from sensor_msgs.msg import Imu, LaserScan
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
-
-from warptracer_bridge.layer_switching import layer_schedule, pitch_degrees
 
 # ROS treats time zero as "latest available", so the first scan cannot use it.
 STAMP_OFFSET = 1.0
 MOUNT_TOLERANCE = 1e-3  # meters
 # The real car's base_link -> laser offset, as roboracer_slam's launch files publish it.
 REAL_CAR_MOUNT = np.array([0.2733, 0.0, 0.096])
-FREE, OCCUPIED = 0, 100  # OccupancyGrid cell values
 
 
 def quat_conjugate(q):
@@ -52,6 +50,19 @@ def quat_multiply(a, b):
 def quat_rotate(q, v):
     t = 2.0 * np.cross(q[..., :3], v)
     return v + q[..., 3:] * t + np.cross(q[..., :3], t)
+
+
+def quat_about(axis, angle):
+    """XYZW rotations by each angle about one axis."""
+    half = 0.5 * np.asarray(angle, dtype=np.float64)
+    return np.concatenate([np.sin(half)[..., None] * np.asarray(axis, dtype=np.float64),
+                           np.cos(half)[..., None]], axis=-1)
+
+
+def heading(q):
+    """Yaw of the body X axis projected onto the ground."""
+    forward = quat_rotate(q, np.array([1.0, 0.0, 0.0]))
+    return np.arctan2(forward[..., 1], forward[..., 0])
 
 
 class Recording:
@@ -105,6 +116,41 @@ class Recording:
         self.linear = quat_rotate(inverse, world[:, :3] + np.cross(world[:, 3:], lever))
         self.angular = quat_rotate(inverse, world[:, 3:])
 
+    def odometry(self, scale_error=0.0, gyro_bias=0.0, gyro_noise=0.0, seed=0):
+        """Planar odometry (x, y, yaw; z = 0) and its body twist at each scan, as the car's imu_odom.
+
+        Each step's true ground-plane displacement is scaled by 1 + scale_error and its
+        heading change gets the gyro errors; with no errors it is the true ground-plane pose.
+        """
+        rng = np.random.default_rng(seed)
+        dt = np.diff(self.times)
+        yaw = np.unwrap(heading(self.base_rotations))
+        true_turn = np.diff(yaw)
+        turn = true_turn + (gyro_bias + gyro_noise * rng.standard_normal(len(dt))) * dt
+        odom_yaw = np.r_[yaw[0], yaw[0] + np.cumsum(turn)]
+        # Each true step in the frame of its true mid-step heading, replayed along the noisy one.
+        mid, odom_mid = yaw[:-1] + 0.5 * true_turn, odom_yaw[:-1] + 0.5 * turn
+        step = np.diff(self.base_positions[:, :2], axis=0)
+        forward = np.cos(mid) * step[:, 0] + np.sin(mid) * step[:, 1]
+        left = -np.sin(mid) * step[:, 0] + np.cos(mid) * step[:, 1]
+        c, s = np.cos(odom_mid), np.sin(odom_mid)
+        moved = (1.0 + scale_error) * np.stack([c * forward - s * left, s * forward + c * left], axis=1)
+        positions = np.zeros((len(self.times), 3))
+        positions[:, :2] = self.base_positions[0, :2] + np.r_[np.zeros((1, 2)), np.cumsum(moved, axis=0)]
+        rotations = quat_about([0.0, 0.0, 1.0], odom_yaw)
+        linear = np.zeros((len(self.times), 3))
+        linear[1:, :2] = np.stack([c * moved[:, 0] + s * moved[:, 1], -s * moved[:, 0] + c * moved[:, 1]], axis=1) / dt[:, None]
+        angular = np.zeros((len(self.times), 3))
+        angular[1:, 2] = turn / dt
+        return positions, rotations, linear, angular
+
+    def imu_rotations(self, pitch_noise=0.0, seed=0):
+        """Body rotations with white noise of pitch_noise degrees about the body Y axis."""
+        if pitch_noise == 0.0:
+            return self.base_rotations
+        noise = np.radians(pitch_noise) * np.random.default_rng(seed + 1).standard_normal(len(self.times))
+        return quat_multiply(self.base_rotations, quat_about([0.0, 1.0, 0.0], noise))
+
     def matches_real_car(self):
         return np.abs(self.mount_position - REAL_CAR_MOUNT).max() < MOUNT_TOLERANCE
 
@@ -123,67 +169,32 @@ class ReplayNode(Node):
         super().__init__("warptracer_replay")
         self.declare_parameter("recording", "")
         self.declare_parameter("rate", 1.0)
-        self.declare_parameter("maps", "")
-        path = self.get_parameter("recording").value
-        self.rate = float(self.get_parameter("rate").value)
+        self.declare_parameter("odom_scale_error", 0.0)
+        self.declare_parameter("gyro_bias", 0.0)
+        self.declare_parameter("gyro_noise", 0.0)
+        self.declare_parameter("pitch_noise", 0.0)
+        self.declare_parameter("seed", 0)
+        self.declare_parameter("start", 0.0)  # seconds into the recording to start at
+        self.declare_parameter("duration", 0.0)  # seconds of the recording to replay; 0 for the rest
+        value = lambda name: self.get_parameter(name).value
+        path = value("recording")
+        self.rate = float(value("rate"))
         if not path:
             raise ValueError("Set the recording parameter to a WarpTracer .npz file")
         if self.rate <= 0.0:
             raise ValueError("rate must be positive")
         self.recording = Recording(path)
+        seed = int(value("seed"))
+        self.odom = self.recording.odometry(float(value("odom_scale_error")), float(value("gyro_bias")),
+                                            float(value("gyro_noise")), seed)
+        self.imu_rotations = self.recording.imu_rotations(float(value("pitch_noise")), seed)
 
         self.clock_publisher = self.create_publisher(Clock, "/clock", 10)
         self.scan_publisher = self.create_publisher(LaserScan, "/scan", 10)
         self.odom_publisher = self.create_publisher(Odometry, "/odom", 10)
-        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.layer_publisher = self.create_publisher(Int32, "/layer", latched)
+        self.imu_publisher = self.create_publisher(Imu, "/sensors/imu/raw", 10)
         self.tf_broadcaster = TransformBroadcaster(self)
         self.static_broadcaster = StaticTransformBroadcaster(self)
-        self.map_publishers = []
-
-    def _publish_maps(self, path, stamp):
-        """Publish each layer's road grid once; late subscribers still receive it.
-
-        Returns the messages so the current layer can be swapped during the replay.
-        """
-        with np.load(path, allow_pickle=False) as data:
-            free = data["free"].astype(bool)
-            resolution = float(data["resolution"])
-            origin = data["origin"].astype(np.float64)
-            layer_heights = data["layer_heights"].astype(np.float64)
-        if len(free) != 2:
-            raise ValueError("Layer switching supports tracks with exactly two layers")
-        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.current_map_publisher = self.create_publisher(OccupancyGrid, "/ground_truth_map/current", latched)
-        messages = []
-        for layer, road in enumerate(free):
-            message = OccupancyGrid()
-            message.header.stamp = stamp
-            message.header.frame_id = "odom"
-            message.info.map_load_time = stamp
-            message.info.resolution = resolution
-            message.info.width, message.info.height = road.shape
-            message.info.origin.position.x = float(origin[0])
-            message.info.origin.position.y = float(origin[1])
-            # Flat sheets, lifted so the layers can be told apart.
-            message.info.origin.position.z = float(layer_heights[layer])
-            message.info.origin.orientation.w = 1.0
-            # WarpTracer grids index [x, y]; OccupancyGrid is row-major from low y.
-            cells = np.where(road.T, FREE, OCCUPIED).astype(np.int8).ravel()
-            message.data = cells.tolist()
-            publisher = self.create_publisher(OccupancyGrid, f"/ground_truth_map/layer_{layer}", latched)
-            publisher.publish(message)
-            self.map_publishers.append(publisher)
-            messages.append(message)
-        self.get_logger().info(f"Published {len(free)} ground truth map layers")
-        return messages
-
-    def _publish_current_map(self, message, stamp):
-        """Show one layer below the car, so the sheet cannot hide it on a ramp."""
-        message.header.stamp = stamp
-        current = OccupancyGrid(header=message.header, info=message.info, data=message.data)
-        current.info.origin.position.z = 0.0
-        self.current_map_publisher.publish(current)
 
     def _transform(self, stamp, parent, child, position, rotation):
         message = TransformStamped()
@@ -217,28 +228,43 @@ class ReplayNode(Node):
         return message
 
     def _odometry(self, stamp, index):
-        recording = self.recording
+        positions, rotations, linear, angular = self.odom
         message = Odometry()
         message.header.stamp = stamp
         message.header.frame_id = "odom"
         message.child_frame_id = "base_link"
         p, q = message.pose.pose.position, message.pose.pose.orientation
-        p.x, p.y, p.z = (float(value) for value in recording.base_positions[index])
-        q.x, q.y, q.z, q.w = (float(value) for value in recording.base_rotations[index])
+        p.x, p.y, p.z = (float(value) for value in positions[index])
+        q.x, q.y, q.z, q.w = (float(value) for value in rotations[index])
         v, w = message.twist.twist.linear, message.twist.twist.angular
-        v.x, v.y, v.z = (float(value) for value in recording.linear[index])
-        w.x, w.y, w.z = (float(value) for value in recording.angular[index])
+        v.x, v.y, v.z = (float(value) for value in linear[index])
+        w.x, w.y, w.z = (float(value) for value in angular[index])
+        return message
+
+    def _imu(self, stamp, index):
+        """The VESC's units: gyro in deg/s, acceleration in g (gravity only; no dynamics)."""
+        rotation = self.imu_rotations[index]
+        message = Imu()
+        message.header.stamp = stamp
+        message.header.frame_id = "imu"
+        q = message.orientation
+        q.x, q.y, q.z, q.w = (float(value) for value in rotation)
+        w = np.degrees(self.recording.angular[index])
+        message.angular_velocity.x, message.angular_velocity.y, message.angular_velocity.z = (float(v) for v in w)
+        g = quat_rotate(quat_conjugate(rotation), np.array([0.0, 0.0, 1.0]))
+        a = message.linear_acceleration
+        a.x, a.y, a.z = (float(value) for value in g)
         return message
 
     def run(self):
         recording = self.recording
-        times = recording.times
+        skip, duration = (float(self.get_parameter(name).value) for name in ("start", "duration"))
+        begin = recording.times[0] + skip
+        end = begin + duration if duration > 0.0 else recording.times[-1]
+        indices = np.flatnonzero((recording.times >= begin) & (recording.times <= end))
+        times = recording.times[indices]
         period = float(np.median(np.diff(times)))
-        first = Time(seconds=float(times[0]) + STAMP_OFFSET).to_msg()
         scans_per_second = max(1, round(1.0 / period))
-        maps = self.get_parameter("maps").value
-        map_messages = self._publish_maps(maps, first) if maps else None
-        layers = layer_schedule(times, pitch_degrees(recording.base_rotations))
         self.get_logger().info(
             f"Replaying {len(times)} scans over {times[-1] - times[0]:.1f} s at {self.rate:g}x; "
             f"mount {np.round(recording.mount_position, 4).tolist()}")
@@ -247,8 +273,9 @@ class ReplayNode(Node):
                 f"base_link -> laser differs from the real car's {REAL_CAR_MOUNT.tolist()}; "
                 "re-record with current WarpTracer")
 
+        positions, rotations = self.odom[:2]
         start = time.monotonic()
-        for index, scan_time in enumerate(times):
+        for index, scan_time in zip(indices, times):
             if not rclpy.ok():
                 return
             delay = start + (scan_time - times[0]) / self.rate - time.monotonic()
@@ -263,15 +290,11 @@ class ReplayNode(Node):
             if index % scans_per_second == 0:
                 self.static_broadcaster.sendTransform(self._transform(
                     stamp, "base_link", "laser", recording.mount_position, recording.mount_rotation))
-            if index == 0 or layers[index] != layers[index - 1]:
-                # Before this scan, so a layer mapper routes it to the new layer.
-                self.layer_publisher.publish(Int32(data=int(layers[index])))
-                self.get_logger().info(f"t={scan_time:.2f} s: car is on layer {layers[index]}")
-                if map_messages:
-                    self._publish_current_map(map_messages[layers[index]], stamp)
+            # IMU before the scan, so layer_detector can switch layers in time for it.
+            self.imu_publisher.publish(self._imu(stamp, index))
             # Transform first, so a scan's pose is available when the scan arrives.
             self.tf_broadcaster.sendTransform(self._transform(
-                stamp, "odom", "base_link", recording.base_positions[index], recording.base_rotations[index]))
+                stamp, "odom", "base_link", positions[index], rotations[index]))
             self.odom_publisher.publish(self._odometry(stamp, index))
             self.scan_publisher.publish(self._scan(stamp, index, period))
         self.get_logger().info("Replay finished")

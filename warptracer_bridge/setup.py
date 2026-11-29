@@ -21,5 +21,6 @@ setup(
     license="MIT",
     entry_points={"console_scripts": ["replay = warptracer_bridge.replay:main",
                                       "layer_mapper = warptracer_bridge.layer_mapper:main",
+                                      "layer_detector = warptracer_bridge.layer_detector:main",
                                       "export_maps = warptracer_bridge.export_maps:main"]},
 )

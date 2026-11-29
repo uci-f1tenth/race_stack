@@ -1,19 +1,18 @@
--- One layer of a layered WarpTracer track; see warptracer_bridge's layer_mapper.
--- Each layer has its own map frame, and layer_mapper places it relative to odom.
+-- Layer 1 of a layered track; see roboracer_cartographer_layer.lua.
 include "roboracer_cartographer.lua"
-
+include "roboracer_cartographer_layer.lua"
 options.map_frame = "layer_1_map"
-options.publish_to_tf = false
-options.publish_tracked_pose = true
 
--- On ramps the level LiDAR shoots over the walls climbing and hits the road
--- descending, so lean on odometry: 100x the default prior weights (10, 40).
--- On the bridge this took layer 1 from 36% to 94% of occupied cells on a true wall.
+-- Upper layers are mostly ramps: corridors whose walls fix the car's heading and sideways
+-- position but not its position along them, so trust odometry for translation (100x the
+-- default prior, 10) and less so for heading (10x, default 40). On the bridge replay (2% odometry
+-- scale error) this gave 69-75% of layer 1's occupied cells on true walls with a 0.001 rad/s gyro
+-- bias but ~30% at 0.005 rad/s; the default 40 holds ~50% at either, so use 40 if the gyro drifts.
 TRAJECTORY_BUILDER_2D.ceres_scan_matcher.translation_weight = 1000
-TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 4000
-
--- Beams with no return (over the walls on a slope) arrive at range_max and clear
--- this much free space; 3 m filled the deck without clearing walls (5 m leaked).
-TRAJECTORY_BUILDER_2D.missing_data_ray_length = 3
+TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 400
+-- And no loop closures: matching a return trip against an earlier one slides it along the
+-- corridor (metres off on the bridge, even with exact odometry). Each trip stands alone,
+-- started at the pose carried over from the floor.
+POSE_GRAPH.constraint_builder.sampling_ratio = 0
 
 return options

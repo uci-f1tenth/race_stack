@@ -1,4 +1,4 @@
-"""Save a layered WarpTracer recording's per-layer road grids for the replay node.
+"""Save a layered WarpTracer recording's per-layer road grids, to score maps with export_maps.
 
 Recordings store the track's generator settings, not its grids, and the ROS
 container has no WarpTracer. Run this from the WarpTracer repository root:

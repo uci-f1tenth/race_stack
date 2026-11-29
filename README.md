@@ -15,6 +15,18 @@ ros2 service call /finish_trajectory cartographer_ros_msgs/srv/FinishTrajectory 
 ros2 run nav2_map_server map_saver_cli -f my_map --ros-args -p save_map_timeout:=10000.0
 # save the cartographer state too; roboracer_cartographer_localization.launch.py needs it (load_state_filename:=...)
 ros2 service call /write_state cartographer_ros_msgs/srv/WriteState "{filename: '/home/f1t/my_map.pbstream', include_unfinished_submaps: true}"
+# Layered tracks (a road that crosses over itself): one Cartographer map per layer, see
+# warptracer_bridge/layer_mapper.py. layer_detector tells the layers apart by IMU pitch (not yet
+# checked on the car: it assumes the VESC's X axis points forward). Start on the floor, drive one
+# full lap back to the start, then save; restart the launch before mapping again.
+cd ~/f1tenth_ws && source install/setup.bash && ros2 launch warptracer_bridge layered_mapping.launch.py
+ros2 run warptracer_bridge export_maps --ros-args -p output:=/home/f1t/track
+#   -> track_layer_N.pgm/.yaml (one map per layer), track_layer_N.pbstream and track_layers.json, which
+#      WarpTracer trains on: uv run warptracer train gpu --map track_layers.json
+# localize on it (initial_layer: the layer the car is put down on); map -> odom comes from layer_mapper
+ros2 launch warptracer_bridge layered_mapping.launch.py mode:=localization map:=/home/f1t/track
+# the same offline from a WarpTracer recording, in the race-stack-mapping image (docker/mapping):
+#   ros2 launch warptracer_bridge layered_replay.launch.py recording:=/data/bridge.npz
 # Foxglove: connect to ws://<car ip>:8765 from Chrome or the Foxglove desktop app (Safari blocks ws://)
 cd ~/f1tenth_ws && colcon build && source install/setup.bash && ros2 launch foxglove_bridge foxglove_bridge_launch.xml
 # Disparity extender:
