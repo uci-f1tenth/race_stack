@@ -15,10 +15,17 @@ ros2 service call /finish_trajectory cartographer_ros_msgs/srv/FinishTrajectory 
 ros2 run nav2_map_server map_saver_cli -f my_map --ros-args -p save_map_timeout:=10000.0
 # save the cartographer state too; roboracer_cartographer_localization.launch.py needs it (load_state_filename:=...)
 ros2 service call /write_state cartographer_ros_msgs/srv/WriteState "{filename: '/home/f1t/my_map.pbstream', include_unfinished_submaps: true}"
+# IMU tilt check (bringup running): prints pitch/roll twice a second, Ctrl+C to stop. Level floor: the
+# mount offset. Both front wheels on a 5 cm block: pitch about +9 deg, roll unchanged. Both left wheels
+# on it: roll goes positive. Anything else means the VESC's axes aren't X forward, Y left.
+cd ~/f1tenth_ws && colcon build && source install/setup.bash && ros2 run warptracer_bridge tilt_check
+# IMU launch check (bringup running, hold the page in AUTO, ~4 m clear on flat ground): drives off to 2 m/s,
+# stops after 2 m, prints whether that would fool layer_detector into a layer switch (FALSE CLIMB/DESCENT)
+cd ~/f1tenth_ws && colcon build && source install/setup.bash && ros2 run warptracer_bridge launch_check
 # Layered tracks (a road that crosses over itself): one Cartographer map per layer, see
 # warptracer_bridge/layer_mapper.py. layer_detector tells the layers apart by IMU pitch (not yet
-# checked on the car: it assumes the VESC's X axis points forward). Start on the floor, drive one
-# full lap back to the start, then save; restart the launch before mapping again.
+# checked on the car: it assumes the VESC's X axis points forward; run the two IMU checks above first).
+# Start on the floor, drive one full lap back to the start, then save; restart the launch before mapping again.
 cd ~/f1tenth_ws && source install/setup.bash && ros2 launch warptracer_bridge layered_mapping.launch.py
 ros2 run warptracer_bridge export_maps --ros-args -p output:=/home/f1t/track
 #   -> track_layer_N.pgm/.yaml (one map per layer), track_layer_N.pbstream and track_layers.json, which

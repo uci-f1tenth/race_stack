@@ -6,6 +6,7 @@
   <maintainer email="you@example.com">Your Name</maintainer>
   <license>MIT</license>
 
+  <exec_depend>ackermann_msgs</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>cartographer_ros</exec_depend>
   <exec_depend>cartographer_ros_msgs</exec_depend>

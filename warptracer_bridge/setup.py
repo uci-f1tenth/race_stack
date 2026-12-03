@@ -22,5 +22,7 @@ setup(
     entry_points={"console_scripts": ["replay = warptracer_bridge.replay:main",
                                       "layer_mapper = warptracer_bridge.layer_mapper:main",
                                       "layer_detector = warptracer_bridge.layer_detector:main",
-                                      "export_maps = warptracer_bridge.export_maps:main"]},
+                                      "export_maps = warptracer_bridge.export_maps:main",
+                                      "tilt_check = warptracer_bridge.tilt_check:main",
+                                      "launch_check = warptracer_bridge.launch_check:main"]},
 )
